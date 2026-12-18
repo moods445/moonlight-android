@@ -1,0 +1,270 @@
+name: Release APK
+
+# Trigger by pushing a tag such as:
+#   git tag v12.2-ex-20261218233000
+#   git push origin v12.2-ex-20261218233000
+on:
+  push:
+    tags:
+      - 'v*-ex-*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Validate tag name
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v[0-9]+(\.[0-9]+)*-ex-[0-9]+$ ]]; then
+            echo "::error::Invalid tag '${tag}'. Expected v<official-version>-ex-<timestamp>, for example v12.2-ex-20261218233000."
+            exit 1
+          fi
+          base="${tag%-ex-*}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "base_tag=${base}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Accept Android SDK licenses
+        run: |
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+
+      - name: Build release APKs
+        run: ./gradlew :app:assembleNonRootRelease :app:assembleRootRelease --console=plain
+
+      - name: Sign release APKs
+        id: signing
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          apksigner="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          build_tools_dir="$(dirname "${apksigner}")"
+          zipalign="${build_tools_dir}/zipalign"
+          if [[ -z "${apksigner}" || ! -x "${zipalign}" ]]; then
+            echo "::error::Could not locate Android build-tools apksigner/zipalign."
+            exit 1
+          fi
+
+          keystore="${RUNNER_TEMP}/release.keystore"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            if [[ -z "${ANDROID_KEYSTORE_PASSWORD:-}" || -z "${ANDROID_KEY_ALIAS:-}" || -z "${ANDROID_KEY_PASSWORD:-}" ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS or ANDROID_KEY_PASSWORD is missing."
+              exit 1
+            fi
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${keystore}"
+            store_pass="${ANDROID_KEYSTORE_PASSWORD}"
+            key_pass="${ANDROID_KEY_PASSWORD}"
+            key_alias="${ANDROID_KEY_ALIAS}"
+            signing_mode="custom"
+          else
+            store_pass="android"
+            key_pass="android"
+            key_alias="moonlight-ex"
+            keytool -genkeypair -v \
+              -keystore "${keystore}" \
+              -storepass "${store_pass}" \
+              -keypass "${key_pass}" \
+              -alias "${key_alias}" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Moonlight EX, O=Moonlight, C=US" >/dev/null
+            signing_mode="temporary"
+          fi
+
+          sign_apk() {
+            local flavor="$1"
+            local out_name="$2"
+            local input
+            input="$(find "app/build/outputs/apk/${flavor}/release" -maxdepth 1 -type f -name '*.apk' | sort | head -n 1)"
+            if [[ -z "${input}" ]]; then
+              echo "::error::No APK found for flavor ${flavor}."
+              exit 1
+            fi
+            local aligned="${RUNNER_TEMP}/${flavor}-aligned.apk"
+            "${zipalign}" -p -f 4 "${input}" "${aligned}"
+            "${apksigner}" sign \
+              --ks "${keystore}" \
+              --ks-key-alias "${key_alias}" \
+              --ks-pass "pass:${store_pass}" \
+              --key-pass "pass:${key_pass}" \
+              --out "dist/${out_name}" \
+              "${aligned}"
+            "${apksigner}" verify "dist/${out_name}" >/dev/null
+          }
+
+          sign_apk "nonRoot" "moonlight-android-${TAG}-nonRoot.apk"
+          sign_apk "root" "moonlight-android-${TAG}-root.apk"
+
+          echo "signing_mode=${signing_mode}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate checksums and QR codes
+        id: artifacts
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          (cd dist && sha256sum ./*.apk > "SHA256SUMS-${TAG}.txt")
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qrencode
+
+          nonroot_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/moonlight-android-${TAG}-nonRoot.apk"
+          root_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/moonlight-android-${TAG}-root.apk"
+          qrencode -t PNG -s 8 -m 4 -l M -o "dist/qrcode-${TAG}-nonRoot.png" "${nonroot_url}"
+          qrencode -t PNG -s 8 -m 4 -l M -o "dist/qrcode-${TAG}-root.png" "${root_url}"
+
+          echo "nonroot_url=${nonroot_url}" >> "$GITHUB_OUTPUT"
+          echo "root_url=${root_url}" >> "$GITHUB_OUTPUT"
+
+      - name: Host QR codes on GitHub
+        id: host_qr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "qr_hosted=false" >> "$GITHUB_OUTPUT"
+
+          branch_ready=true
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/qr-codes" >/dev/null 2>&1; then
+            if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/heads/qr-codes" \
+              -f sha="${GITHUB_SHA}" >/dev/null; then
+              branch_ready=false
+            fi
+          fi
+
+          if [[ "${branch_ready}" != "true" ]]; then
+            echo "::warning::Could not create the qr-codes branch; QR codes will only be attached to the release."
+            exit 0
+          fi
+
+          upload_qr() {
+            local name="$1"
+            local path="qr/${TAG}/${name}"
+            local content existing_sha
+            content="$(base64 -w0 "dist/${name}")"
+            existing_sha="$(gh api "repos/${GITHUB_REPOSITORY}/contents/${path}?ref=qr-codes" --jq '.sha' 2>/dev/null || true)"
+            if [[ -n "${existing_sha}" ]]; then
+              gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/${path}" \
+                -f message="Update QR code for ${TAG}" \
+                -f content="${content}" \
+                -f branch="qr-codes" \
+                -f sha="${existing_sha}" >/dev/null
+            else
+              gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/${path}" \
+                -f message="Add QR code for ${TAG}" \
+                -f content="${content}" \
+                -f branch="qr-codes" >/dev/null
+            fi
+          }
+
+          if upload_qr "qrcode-${TAG}-nonRoot.png" && upload_qr "qrcode-${TAG}-root.png"; then
+            echo "qr_hosted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::QR code upload failed; QR codes will still be attached to the release."
+          fi
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          BASE_TAG: ${{ steps.tag.outputs.base_tag }}
+          NONROOT_URL: ${{ steps.artifacts.outputs.nonroot_url }}
+          ROOT_URL: ${{ steps.artifacts.outputs.root_url }}
+          QR_HOSTED: ${{ steps.host_qr.outputs.qr_hosted }}
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          qr_base="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/qr-codes/qr/${TAG}"
+          {
+            echo "## Moonlight Android ${TAG}"
+            echo
+            echo "- 基于官方 tag：\`${BASE_TAG}\`"
+            echo "- 扩展版本 tag：\`${TAG}\`"
+            echo "- 构建提交：\`${GITHUB_SHA}\`"
+            echo
+            echo "### 下载"
+            echo
+            echo "- [主程序 APK（nonRoot）：moonlight-android-${TAG}-nonRoot.apk](${NONROOT_URL})"
+            echo "- [旧设备兼容 APK（root，Android 7.1 及以下）：moonlight-android-${TAG}-root.apk](${ROOT_URL})"
+            echo "- [SHA256 校验文件：SHA256SUMS-${TAG}.txt](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/SHA256SUMS-${TAG}.txt)"
+            echo
+            if [[ "${QR_HOSTED}" == "true" ]]; then
+              echo "### 扫码下载"
+              echo
+              echo "| 主程序 APK（nonRoot） | 旧设备兼容 APK（root） |"
+              echo "| --- | --- |"
+              echo "| ![nonRoot APK 下载二维码](${qr_base}/qrcode-${TAG}-nonRoot.png) | ![root APK 下载二维码](${qr_base}/qrcode-${TAG}-root.png) |"
+              echo
+            else
+              echo "### 二维码"
+              echo
+              echo "本次未能将二维码托管到仓库分支，因此未在 Release 说明中内嵌显示；二维码 PNG 已作为 Release 附件上传："
+              echo
+              echo "- [nonRoot APK 下载二维码](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/qrcode-${TAG}-nonRoot.png)"
+              echo "- [root APK 下载二维码](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/qrcode-${TAG}-root.png)"
+              echo
+            fi
+            if [[ "${SIGNING_MODE}" == "temporary" ]]; then
+              echo "> 注意：本仓库未配置 Android 签名 Secrets，本次 APK 使用构建时生成的临时签名，可直接安装；后续版本若签名变化，覆盖安装前需先卸载旧版本。"
+              echo
+            fi
+          } > release-notes.md
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          title="Moonlight Android ${TAG}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "${title}" --notes-file release-notes.md
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "${title}" \
+              --notes-file release-notes.md \
+              --verify-tag
+          fi
