@@ -43,6 +43,7 @@ import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.PictureInPictureParams;
+import android.app.PictureInPictureUiState;
 import android.app.Service;
 import android.content.ComponentName;
 import android.content.Context;
@@ -349,7 +350,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (prefConfig.enableHdr) {
             // Start our HDR checklist
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                Display display = getWindowManager().getDefaultDisplay();
+                Display display = UiHelper.getDisplay(this);
                 Display.HdrCapabilities hdrCaps = display.getHdrCapabilities();
 
                 // We must now ensure our display is compatible with HDR10
@@ -549,7 +550,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void setPreferredOrientationForCurrentDisplay() {
-        Display display = getWindowManager().getDefaultDisplay();
+        Display display = UiHelper.getDisplay(this);
 
         // For semi-square displays, we use more complex logic to determine which orientation to use (if any)
         if (PreferenceConfiguration.isSquarishScreen(display)) {
@@ -598,55 +599,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Refresh layout of OSC for possible new screen size
             virtualController.refreshLayout();
         }
-
-        // Hide on-screen overlays in PiP mode
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (isInPictureInPictureMode()) {
-                isHidingOverlays = true;
-
-                if (virtualController != null) {
-                    virtualController.hide();
-                }
-
-                if (quickConfigPanel != null) {
-                    quickConfigPanel.setOverlaysVisible(false);
-                }
-
-                performanceOverlayView.setVisibility(View.GONE);
-                notificationOverlayView.setVisibility(View.GONE);
-
-                // Disable sensors while in PiP mode
-                controllerHandler.disableSensors();
-
-                // Update GameManager state to indicate we're in PiP (still gaming, but interruptible)
-                UiHelper.notifyStreamEnteringPiP(this);
-            }
-            else {
-                isHidingOverlays = false;
-
-                // Restore overlays to previous state when leaving PiP
-
-                if (virtualController != null) {
-                    virtualController.show();
-                }
-
-                if (quickConfigPanel != null) {
-                    quickConfigPanel.setOverlaysVisible(true);
-                }
-
-                if (prefConfig.enablePerfOverlay) {
-                    performanceOverlayView.setVisibility(View.VISIBLE);
-                }
-
-                notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
-
-                // Enable sensors again after exiting PiP
-                controllerHandler.enableSensors();
-
-                // Update GameManager state to indicate we're out of PiP (gaming, non-interruptible)
-                UiHelper.notifyStreamExitingPiP(this);
-            }
-        }
     }
 
     @TargetApi(Build.VERSION_CODES.O)
@@ -679,14 +631,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void updatePipAutoEnter() {
-        if (!prefConfig.enablePip) {
+        if (!prefConfig.enablePip || isFinishing() || isDestroyed()) {
             return;
         }
 
         boolean autoEnter = connected && suppressPipRefCount == 0;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            setPictureInPictureParams(getPictureInPictureParams(autoEnter));
+            try {
+                setPictureInPictureParams(getPictureInPictureParams(autoEnter));
+            } catch (IllegalArgumentException ignored) {}
         }
         else {
             autoEnterPip = autoEnter;
@@ -749,6 +703,73 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
+    private void adjustUiStateForPip(boolean isPip) {
+        if (isPip) {
+            isHidingOverlays = true;
+
+            if (virtualController != null) {
+                virtualController.hide();
+            }
+
+            if (quickConfigPanel != null) {
+                quickConfigPanel.setOverlaysVisible(false);
+            }
+
+            performanceOverlayView.setVisibility(View.GONE);
+            notificationOverlayView.setVisibility(View.GONE);
+
+            // Disable sensors while in PiP mode
+            if (controllerHandler != null) {
+                controllerHandler.disableSensors();
+            }
+
+            // Update GameManager state to indicate we're in PiP (still gaming, but interruptible)
+            UiHelper.notifyStreamEnteringPiP(this);
+        }
+        else {
+            isHidingOverlays = false;
+
+            // Restore overlays to previous state when leaving PiP
+
+            if (virtualController != null) {
+                virtualController.show();
+            }
+
+            if (quickConfigPanel != null) {
+                quickConfigPanel.setOverlaysVisible(true);
+            }
+
+            if (prefConfig.enablePerfOverlay) {
+                performanceOverlayView.setVisibility(View.VISIBLE);
+            }
+
+            notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
+
+            // Enable sensors again after exiting PiP
+            if (controllerHandler != null) {
+                controllerHandler.enableSensors();
+            }
+
+            // Update GameManager state to indicate we're out of PiP (gaming, non-interruptible)
+            UiHelper.notifyStreamExitingPiP(this);
+        }
+    }
+
+    @Override
+    public void onPictureInPictureUiStateChanged(PictureInPictureUiState pipState) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            if (pipState.isTransitioningToPip()) {
+                adjustUiStateForPip(true);
+            }
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        adjustUiStateForPip(isInPictureInPictureMode);
+    }
+
     @Override
     @TargetApi(Build.VERSION_CODES.R)
     public boolean onPictureInPictureRequested() {
@@ -789,7 +810,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Display display = getWindowManager().getDefaultDisplay();
+            Display display = UiHelper.getDisplay(this);
             for (Display.Mode candidate : display.getSupportedModes()) {
                 // Ignore insets if this is an exact match for the display resolution
                 if ((width == candidate.getPhysicalWidth() && height == candidate.getPhysicalHeight()) ||
@@ -809,7 +830,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private float prepareDisplayForRendering() {
-        Display display = getWindowManager().getDefaultDisplay();
+        Display display = UiHelper.getDisplay(this);
         WindowManager.LayoutParams windowLayoutParams = getWindow().getAttributes();
         float displayRefreshRate;
 
@@ -993,7 +1014,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         else {
             // Use the lower of the current refresh rate and the selected refresh rate.
             // The preferred refresh rate may not actually be applied (ex: Battery Saver mode).
-            return Math.min(getWindowManager().getDefaultDisplay().getRefreshRate(), displayRefreshRate);
+            return Math.min(UiHelper.getDisplay(this).getRefreshRate(), displayRefreshRate);
         }
     }
 
@@ -1042,11 +1063,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // that case here too.
         if (isInMultiWindowMode) {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            decoderRenderer.notifyVideoBackground();
+            if (decoderRenderer != null) {
+                decoderRenderer.notifyVideoBackground();
+            }
         }
         else {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            decoderRenderer.notifyVideoForeground();
+            if (decoderRenderer != null) {
+                decoderRenderer.notifyVideoForeground();
+            }
         }
 
         // Correct the system UI visibility flags
@@ -1174,7 +1199,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private void setInputGrabState(boolean grab) {
         // Grab/ungrab the mouse cursor
-        if (grab) {
+        if (grab && !isFinishing() && !isDestroyed()) {
             inputCaptureProvider.enableCapture();
 
             // Enabling capture may hide the cursor again, so
@@ -1372,7 +1397,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // are disabled. If they are enabled, handleMotionEvent() will take
             // care of this.
             if (!prefConfig.mouseNavButtons) {
-                conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
+                if (conn != null) {
+                    conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
+                }
             }
 
             // Always return true, otherwise the back press will be propagated
@@ -1385,7 +1412,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
-            handled = controllerHandler.handleButtonDown(event);
+            if (controllerHandler != null) {
+                handled = controllerHandler.handleButtonDown(event);
+            }
         }
 
         // Try the keyboard handler if it wasn't handled as a game controller
@@ -1457,7 +1486,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // are disabled. If they are enabled, handleMotionEvent() will take
             // care of this.
             if (!prefConfig.mouseNavButtons) {
-                conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+                if (conn != null) {
+                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+                }
             }
 
             // Always return true, otherwise the back press will be propagated
@@ -1469,7 +1500,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
-            handled = controllerHandler.handleButtonUp(event);
+            if (controllerHandler != null) {
+                handled = controllerHandler.handleButtonUp(event);
+            }
         }
 
         // Try the keyboard handler if it wasn't handled as a game controller
@@ -2479,6 +2512,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 connected = true;
                 connecting = false;
+
+                // The activity state could have changed before our runnable was scheduled
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+
                 updatePipAutoEnter();
 
                 // Hide the mouse cursor now after a short delay.

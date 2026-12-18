@@ -43,5 +43,6 @@ app/.externalNativeBuild/
 # NDK stuff
 .cxx/
 
-
 .codegraph/
+# Prebuilt dependencies
+libs/
